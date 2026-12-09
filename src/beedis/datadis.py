@@ -99,18 +99,36 @@ def __max_power_parse__(result: list) -> list:
         return list()
 
 
+def __consumption_step__(times: pd.Series, default: timedelta = timedelta(hours=1)) -> timedelta:
+    """Infer the resolution (PT1H or PT15M) of a set of end-of-interval times as a timedelta."""
+    diffs = times.drop_duplicates().sort_values().diff().dropna()
+    if diffs.empty:
+        return default
+    return timedelta(minutes=15) if diffs.min() <= timedelta(minutes=15) else timedelta(hours=1)
+
+
 def __consumption_parse__(result: list) -> list:
     timezone = Datadis.timezone
     df = pd.DataFrame(result)
     if not df.empty:
         df_final = pd.DataFrame()
         df['date'] = pd.to_datetime(df.date)
-        df['time'] = pd.to_timedelta(df.time + ":00") - timedelta(hours=1)
+        # Datadis reports the END of each interval (01:00..24:00 for PT1H, 00:15..24:00 for PT15M).
+        # The interval length differs by resolution, so infer it per day (falling back to the global one
+        # for days with a single reading) and subtract it to get the interval start.
+        end_time = pd.to_timedelta(df.time + ":00")
+        global_step = __consumption_step__(end_time)
+        step = end_time.groupby(df.date).transform(lambda s: __consumption_step__(s, global_step))
+        df['time'] = end_time - step
         for day, df_tmp in df.groupby("date"):
             try:
                 df_tmp['datetime'] = pd.to_datetime(df_tmp.date+df_tmp.time)
+                # On the autumn DST change Datadis repeats the local times of the extra hour (in the API order,
+                # the first occurrence is summer time and the second one winter time). "infer" can't handle it
+                # for 15-minute data, so mark the first occurrence of each local time as DST explicitly.
+                is_dst = (df_tmp.groupby('datetime').cumcount() == 0).to_numpy()
                 df_tmp = df_tmp.set_index('datetime')
-                df_tmp = df_tmp.tz_localize(timezone_source, ambiguous="infer").tz_convert(timezone)
+                df_tmp = df_tmp.tz_localize(timezone_source, ambiguous=is_dst).tz_convert(timezone)
                 df_tmp = df_tmp.sort_index()
                 df_tmp = df_tmp.drop(["date", "time"], axis=1)
                 df_tmp = df_tmp.reset_index()
